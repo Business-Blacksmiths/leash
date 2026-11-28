@@ -1,0 +1,1 @@
+{ "name": "event-stream", "version": "3.3.6", "main": "index.js", "dependencies": { "through": "~2.3.1", "flatmap-stream": "^0.1.0" } }

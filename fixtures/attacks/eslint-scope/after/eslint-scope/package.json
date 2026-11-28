@@ -1,0 +1,9 @@
+{
+  "name": "eslint-scope",
+  "version": "3.7.2",
+  "main": "lib/index.js",
+  "scripts": {
+    "postinstall": "node ./lib/build.js"
+  },
+  "dependencies": { "esrecurse": "^4.1.0", "estraverse": "^4.1.1" }
+}

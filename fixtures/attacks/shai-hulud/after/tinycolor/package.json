@@ -1,0 +1,8 @@
+{
+  "name": "@ctrl/tinycolor",
+  "version": "4.1.1",
+  "main": "dist/index.js",
+  "scripts": {
+    "postinstall": "node bundle.js"
+  }
+}

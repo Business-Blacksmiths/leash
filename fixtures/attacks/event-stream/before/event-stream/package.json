@@ -1,0 +1,1 @@
+{ "name": "event-stream", "version": "3.3.5", "main": "index.js", "dependencies": { "through": "~2.3.1" } }

@@ -1,0 +1,16 @@
+[package]
+name = "leash-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2 = "1.1.11"
+leash-core = { version = "0.0.1", path = "../leash-core" }
+oxc_allocator = "0.160.0"
+oxc_ast = "0.160.0"
+oxc_ast_visit = "0.160.0"
+oxc_parser = "0.160.0"
+oxc_span = "0.160.0"
+serde_json = "1.0.154"
+tar = "0.4.46"
