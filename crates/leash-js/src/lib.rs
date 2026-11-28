@@ -49,6 +49,7 @@ pub fn analyze_files(files: &[(String, Vec<u8>)]) -> Vec<Finding> {
             location: path.clone(),
             snippet: snippet.into(),
             confidence: CERTAIN,
+            suspicious: false,
         };
         if path == "package.json" {
             out.extend(install_scripts(&String::from_utf8_lossy(data)));
@@ -65,6 +66,7 @@ pub fn analyze_files(files: &[(String, Vec<u8>)]) -> Vec<Finding> {
                     location: path.clone(),
                     snippet: "<too large>".into(),
                     confidence: LIKELY,
+                    suspicious: false,
                 });
             } else {
                 out.extend(analyze_js(path, &String::from_utf8_lossy(data)));
@@ -101,6 +103,7 @@ fn install_scripts(pkg_json: &str) -> Vec<Finding> {
                 location: format!("package.json:{line}"),
                 snippet: format!("{k}: {cmd}"),
                 confidence: CERTAIN,
+                suspicious: false,
             })
         })
         .collect()
@@ -355,6 +358,7 @@ impl<'s> Analyzer<'s> {
             location: format!("{}:{line}", self.path),
             snippet,
             confidence,
+            suspicious: false,
         });
     }
 
