@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 
+pub mod markdown;
+
 pub const SCHEMA: &str = "leash.lock/v1";
 /// Locations kept per capability per package. Snippet hashes are kept in full.
 const MAX_LOCATIONS: usize = 5;
