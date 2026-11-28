@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, thread};
 
 const USAGE: &str = "usage:
-  leash lock [--dir DIR]           write DIR/leash.lock from package-lock.json or pnpm-lock.yaml
+  leash lock [--dir DIR]           write DIR/leash.lock from package-lock.json, pnpm-lock.yaml or yarn.lock
   leash diff BASE [HEAD] [--json]  compare two leash.lock files (HEAD defaults to ./leash.lock);
                                    exits 1 when any package gains a capability
 
@@ -38,7 +38,11 @@ fn lock(args: &[String]) -> Result<ExitCode, String> {
         [flag, d] if flag == "--dir" => PathBuf::from(d),
         _ => return Err(USAGE.into()),
     };
-    let (source, nodes) = leash_js::read_lockfile(&dir)?;
+    let (source, mut nodes) = leash_js::read_lockfile(&dir)?;
+    // Only Berry leaves integrity empty on purpose; elsewhere an empty one must still fail verification.
+    if source == "yarn.lock" {
+        fill_integrity(&mut nodes)?;
+    }
     let unique: Vec<&Node> = nodes
         .iter()
         .map(|n| (n.integrity.as_str(), n))
@@ -201,4 +205,95 @@ fn fetch(project: &Path, cache: &Path, n: &Node) -> Result<Vec<u8>, String> {
         .and_then(|_| fs::rename(&tmp, &file))
         .map_err(|e| format!("cache {}: {e}", file.display()))?;
     Ok(data)
+}
+
+/// yarn Berry pins only Yarn's own zip checksum, so its nodes arrive with an empty integrity (see leash-js
+/// `lockfile/yarn.rs` for the trust difference). Take `dist.integrity` from the registry's version document
+/// instead; `fetch` then verifies the tarball against it. Any lookup failure aborts the lock.
+// ponytail: one metadata request per package on every run, even with a warm tarball cache; cache name@version → SRI if lock time matters
+fn fill_integrity(nodes: &mut [Node]) -> Result<(), String> {
+    let todo: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].integrity.is_empty()).collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    eprintln!(
+        "leash: warning: {} package(s) have no registry hash in the lockfile (yarn Berry); verifying them against registry metadata instead",
+        todo.len()
+    );
+    let found = parallel(&todo, |&i| {
+        registry_integrity(&nodes[i]).map_err(|e| format!("{}@{}: {e}", nodes[i].name, nodes[i].version))
+    });
+    let errors: Vec<String> = todo
+        .iter()
+        .zip(found)
+        .filter_map(|(&i, r)| r.map(|sri| nodes[i].integrity = sri).err())
+        .collect();
+    if !errors.is_empty() {
+        return Err(format!(
+            "no registry integrity for {} package(s):\n  {}",
+            errors.len(),
+            errors.join("\n  ")
+        ));
+    }
+    Ok(())
+}
+
+/// `<registry>/<name>/-/<file>.tgz` → `dist.integrity` from `<registry>/<name>/<version>`.
+fn registry_integrity(n: &Node) -> Result<String, String> {
+    let (pkg, _) = n
+        .resolved
+        .split_once("/-/")
+        .ok_or_else(|| format!("{}: not a registry tarball URL", n.resolved))?;
+    let url = format!("{pkg}/{}", n.version);
+    let body = ureq::get(&url)
+        .call()
+        .and_then(|mut r| r.body_mut().read_to_string())
+        .map_err(|e| format!("{url}: {e}"))?;
+    let doc: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("{url}: {e}"))?;
+    doc["dist"]["integrity"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| format!("{url}: no dist.integrity"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    #[test]
+    fn berry_integrity_from_registry_metadata() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        thread::spawn(move || {
+            for mut s in server.incoming().flatten() {
+                let mut lines = BufReader::new(&s).lines().map_while(Result::ok);
+                let first = lines.next().unwrap_or_default();
+                lines.find(|l| l.is_empty()); // drain headers
+                let (status, body) = if first.starts_with("GET /@s/a/1.0.0 ") {
+                    ("200 OK", r#"{"dist":{"integrity":"sha512-abc"}}"#)
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let node = |v: &str| Node {
+            name: "@s/a".into(),
+            version: v.into(),
+            integrity: String::new(),
+            resolved: format!("{base}/@s/a/-/a-{v}.tgz"),
+            deps: vec![],
+        };
+        let mut nodes = [node("1.0.0")];
+        fill_integrity(&mut nodes).unwrap();
+        assert_eq!(nodes[0].integrity, "sha512-abc");
+        // Fail closed: a package the registry does not vouch for aborts the lock.
+        let err = fill_integrity(&mut [node("2.0.0")]).unwrap_err();
+        assert!(err.contains("@s/a@2.0.0"), "{err}");
+    }
 }
