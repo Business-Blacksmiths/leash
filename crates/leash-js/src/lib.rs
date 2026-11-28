@@ -8,8 +8,9 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
+use oxc_semantic::{Scoping, SemanticBuilder, SymbolFlags, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 
 /// Decompressed-size ceiling per tarball, to stop gzip bombs.
@@ -121,7 +122,8 @@ pub fn analyze_js(path: &str, src: &str) -> Vec<Finding> {
             ret = r;
         }
     }
-    let mut v = Analyzer::new(path, src, &ret.program);
+    let scoping = SemanticBuilder::new().build(&ret.program).semantic.into_scoping();
+    let mut v = Analyzer::new(path, src, scoping);
     if !ret.diagnostics.is_empty() && ret.program.body.is_empty() && !src.trim().is_empty() {
         v.hit(Cap::CodeDynamic, Span::new(0, 0), LIKELY); // unparseable: cannot vouch for it
     }
@@ -280,64 +282,69 @@ const SHARED_ROOTS: &[&str] = &[
     "Buffer",
 ];
 
-// ponytail: bindings are tracked by name per file with no scope analysis (a shadowing local can mislead it); move to oxc_semantic if false positives show up in M1 measurement
+// ponytail: `bindings` fills in visit order, so a use above its `require` (a hoisted function's body) is missed; resolve the symbol's declarator lazily if that shows up
 struct Analyzer<'s> {
     path: &'s str,
     src: &'s str,
     line_starts: Vec<usize>,
-    bindings: HashMap<String, Module>,
-    /// Every name declared anywhere in the file: a local `self`/`window`/`fetch` is not the global.
-    declared: HashSet<String>,
+    /// Resolves every reference to its declaring symbol (oxc_semantic); unresolved means global.
+    scoping: Scoping,
+    /// Locals bound to a tracked module: `const fs = require('fs')`, `var t = process`.
+    bindings: HashMap<SymbolId, Module>,
     out: Vec<Finding>,
 }
 
-struct Declared(HashSet<String>);
-impl<'a> Visit<'a> for Declared {
-    fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
-        self.0.insert(it.name.to_string());
-    }
-}
-
 impl<'s> Analyzer<'s> {
-    fn new(path: &'s str, src: &'s str, program: &Program) -> Self {
+    fn new(path: &'s str, src: &'s str, scoping: Scoping) -> Self {
         let line_starts = std::iter::once(0)
             .chain(src.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        let mut d = Declared(HashSet::new());
-        d.visit_program(program);
-        let mut bindings = HashMap::new();
-        if !d.0.contains("process") {
-            bindings.insert("process".to_string(), Module::Process);
-        }
         Analyzer {
             path,
             src,
             line_starts,
-            bindings,
-            declared: d.0,
+            scoping,
+            bindings: HashMap::new(),
             out: Vec::new(),
         }
     }
 
-    fn global(&self, name: &str) -> bool {
-        !self.declared.contains(name)
+    /// The local symbol `id` refers to. `None` is a global, and so is anything semantic did not
+    /// resolve or a TS `declare` (no runtime binding): failing open would hide capabilities.
+    fn local(&self, id: &IdentifierReference) -> Option<SymbolId> {
+        let s = self.scoping.get_reference(id.reference_id.get()?).symbol_id()?;
+        (!self.scoping.symbol_flags(s).contains(SymbolFlags::Ambient)).then_some(s)
+    }
+
+    fn global(&self, id: &IdentifierReference) -> bool {
+        self.local(id).is_none()
+    }
+
+    /// `require`, unless it names a function declared in this file:
+    /// that body is analyzed on its own. A parameter or `createRequire(…)` result may be the real loader.
+    // ponytail: `var require = function…` still counts as the loader; read the declarator via AstNodes if that over-reports
+    fn loader(&self, id: &IdentifierReference) -> bool {
+        id.name == "require"
+            && self
+                .local(id)
+                .is_none_or(|s| !self.scoping.symbol_flags(s).is_function())
     }
 
     fn global_object(&self, e: &Expression) -> bool {
-        matches!(e.without_parentheses(), Expression::Identifier(id) if GLOBAL_OBJECTS.contains(&id.name.as_str()) && self.global(&id.name))
+        matches!(e.without_parentheses(), Expression::Identifier(id) if GLOBAL_OBJECTS.contains(&id.name.as_str()) && self.global(id))
     }
 
     /// `fetch` or `globalThis.fetch` → `"fetch"`, unless `fetch` is a local.
     fn global_name<'a>(&self, e: &'a Expression<'a>) -> Option<&'a str> {
         match e.without_parentheses() {
-            Expression::Identifier(id) if self.global(&id.name) => Some(id.name.as_str()),
+            Expression::Identifier(id) if self.global(id) => Some(id.name.as_str()),
             Expression::StaticMemberExpression(m) if self.global_object(&m.object) => Some(m.property.name.as_str()),
             _ => None,
         }
     }
 
     fn shared_root(&self, e: &Expression) -> bool {
-        member_root(e).is_some_and(|r| SHARED_ROOTS.contains(&r) && self.global(r))
+        member_root(e).is_some_and(|r| SHARED_ROOTS.contains(&r.name.as_str()) && self.global(r))
     }
 
     fn hit(&mut self, cap: Cap, span: Span, confidence: Confidence) {
@@ -364,17 +371,22 @@ impl<'s> Analyzer<'s> {
         }
     }
 
-    /// An import/require of `spec`. `bind` is the local name it is assigned to, if any.
-    fn import(&mut self, spec: &str, span: Span, bind: Option<&str>) {
+    /// An import/require of `spec`. `bind` is the local it is assigned to, if any.
+    fn import(&mut self, spec: &str, span: Span, bind: Option<SymbolId>) {
         if let Some(cap) = import_cap(spec) {
             self.hit(cap, span, CERTAIN);
         } else if let Some(m) = tracked_module(spec) {
-            match bind {
-                Some(name) => {
-                    self.bindings.insert(name.to_string(), m);
-                }
-                None => self.hits(coarse_caps(m), span, LIKELY),
+            self.bind(bind, m, span);
+        }
+    }
+
+    /// Track uses of local `sym` as module `m`; with no local to track, assume the coarse caps.
+    fn bind(&mut self, sym: Option<SymbolId>, m: Module, span: Span) {
+        match sym {
+            Some(s) => {
+                self.bindings.insert(s, m);
             }
+            None => self.hits(coarse_caps(m), span, LIKELY),
         }
     }
 
@@ -390,25 +402,40 @@ impl<'s> Analyzer<'s> {
         }
     }
 
+    fn tracked_id(&self, id: &IdentifierReference) -> Option<Module> {
+        match self.local(id) {
+            Some(s) => self.bindings.get(&s).copied(),
+            None => (id.name == "process").then_some(Module::Process),
+        }
+    }
+
     fn tracked(&self, e: &Expression) -> Option<Module> {
         match e.without_parentheses() {
-            Expression::Identifier(id) => self.bindings.get(id.name.as_str()).copied(),
-            // globalThis.process
-            Expression::StaticMemberExpression(m) if self.global_object(&m.object) => self
-                .bindings
-                .get(m.property.name.as_str())
-                .copied()
-                .filter(|&m| m == Module::Process),
+            Expression::Identifier(id) => self.tracked_id(id),
+            Expression::StaticMemberExpression(m) if m.property.name == "process" && self.global_object(&m.object) => {
+                Some(Module::Process) // globalThis.process
+            }
             _ => None,
         }
     }
-}
 
-fn is_require(callee: &Expression) -> bool {
-    match callee.without_parentheses() {
-        Expression::Identifier(id) => id.name == "require",
-        Expression::StaticMemberExpression(m) => m.property.name == "require" && m.object.is_specific_id("module"),
-        _ => false,
+    // ponytail: `module` is matched by name, not scope: a `module` parameter is usually the real one (bundlers)
+    fn is_require(&self, callee: &Expression) -> bool {
+        match callee.without_parentheses() {
+            Expression::Identifier(id) => self.loader(id),
+            Expression::StaticMemberExpression(m) => m.property.name == "require" && m.object.is_specific_id("module"),
+            _ => false,
+        }
+    }
+
+    /// `require('x')` with a literal argument → `"x"`.
+    fn require_spec<'a>(&self, e: &'a Expression<'a>) -> Option<&'a str> {
+        match e.without_parentheses() {
+            Expression::CallExpression(c) if self.is_require(&c.callee) => {
+                literal(c.arguments.first()?.as_expression()?)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -420,21 +447,13 @@ fn literal<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
     }
 }
 
-/// `require('x')` with a literal argument → `"x"`.
-fn require_spec<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
-    match e.without_parentheses() {
-        Expression::CallExpression(c) if is_require(&c.callee) => literal(c.arguments.first()?.as_expression()?),
-        _ => None,
-    }
-}
-
 /// Root identifier of `a.b[c].d`.
-fn member_root<'a>(mut e: &'a Expression<'a>) -> Option<&'a str> {
+fn member_root<'a>(mut e: &'a Expression<'a>) -> Option<&'a IdentifierReference<'a>> {
     loop {
         match e.without_parentheses() {
             Expression::StaticMemberExpression(m) => e = &m.object,
             Expression::ComputedMemberExpression(m) => e = &m.object,
-            Expression::Identifier(id) => return Some(id.name.as_str()),
+            Expression::Identifier(id) => return Some(id),
             _ => return None,
         }
     }
@@ -464,10 +483,10 @@ impl<'a> Visit<'a> for Analyzer<'_> {
                     self.import_named(spec, it.span, name);
                 }
                 ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                    self.import(spec, it.span, Some(s.local.name.as_str()))
+                    self.import(spec, it.span, s.local.symbol_id.get())
                 }
                 ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                    self.import(spec, it.span, Some(s.local.name.as_str()))
+                    self.import(spec, it.span, s.local.symbol_id.get())
                 }
             }
         }
@@ -498,7 +517,7 @@ impl<'a> Visit<'a> for Analyzer<'_> {
             return walk::walk_variable_declarator(self, it);
         };
         // `const fs = require('fs')`, `const { env } = process`
-        let spec = require_spec(init);
+        let spec = self.require_spec(init);
         let from_binding = if spec.is_none() { self.tracked(init) } else { None };
         if spec.is_none() && from_binding.is_none() {
             return walk::walk_variable_declarator(self, it);
@@ -506,10 +525,8 @@ impl<'a> Visit<'a> for Analyzer<'_> {
         let span = init.span();
         match &it.id {
             BindingPattern::BindingIdentifier(id) => match (spec, from_binding) {
-                (Some(s), _) => self.import(s, span, Some(id.name.as_str())),
-                (None, Some(m)) => {
-                    self.bindings.insert(id.name.to_string(), m); // alias: `var t = process`
-                }
+                (Some(s), _) => self.import(s, span, id.symbol_id.get()),
+                (None, Some(m)) => self.bind(id.symbol_id.get(), m, span), // alias: `var t = process`
                 _ => {}
             },
             BindingPattern::ObjectPattern(p) => {
@@ -542,7 +559,7 @@ impl<'a> Visit<'a> for Analyzer<'_> {
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         let callee = it.callee.without_parentheses();
-        if is_require(callee) {
+        if self.is_require(callee) {
             match it.arguments.first().and_then(|a| a.as_expression()).and_then(literal) {
                 Some(spec) => self.import(spec, it.span, None),
                 None => self.hit(Cap::CodeDynamic, it.span, LIKELY), // require(computed)
@@ -556,13 +573,16 @@ impl<'a> Visit<'a> for Analyzer<'_> {
             }
             _ => {}
         }
-        if matches!(callee, Expression::Identifier(id) if self.bindings.contains_key(id.name.as_str())) {
-            return walk::walk_arguments(self, &it.arguments); // `process(x)`: a local function, not the builtin
+        if matches!(callee, Expression::Identifier(id) if self.tracked_id(id).is_some()) {
+            return walk::walk_arguments(self, &it.arguments); // calling `fs(x)` itself is not an escape
         }
         // Object.defineProperty(Array.prototype, …), Object.assign(globalThis, …)
         if let Expression::StaticMemberExpression(m) = callee {
             let target = matches!(
-                (member_root(&m.object), m.property.name.as_str()),
+                (
+                    member_root(&m.object).map(|r| r.name.as_str()),
+                    m.property.name.as_str()
+                ),
                 (
                     Some("Object"),
                     "defineProperty" | "defineProperties" | "setPrototypeOf" | "assign"
@@ -594,7 +614,7 @@ impl<'a> Visit<'a> for Analyzer<'_> {
         if let Some(m) = self.tracked(&it.object) {
             return self.hits(member_caps(m, prop), it.span, CERTAIN);
         }
-        if let Some(m) = require_spec(&it.object).and_then(tracked_module) {
+        if let Some(m) = self.require_spec(&it.object).and_then(tracked_module) {
             return self.hits(member_caps(m, prop), it.span, CERTAIN); // require('fs').readFileSync
         }
         if self.global_object(&it.object) {
@@ -660,13 +680,13 @@ impl<'a> Visit<'a> for Analyzer<'_> {
 
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
         let name = it.name.as_str();
-        if let Some(&m) = self.bindings.get(name) {
+        if let Some(m) = self.tracked_id(it) {
             return self.hits(coarse_caps(m), it.span, LIKELY); // escaped: passed around or aliased
         }
         match name {
-            _ if NET_GLOBALS.contains(&name) && self.global(name) => self.hit(Cap::NetClient, it.span, CERTAIN),
-            "eval" if self.global(name) => self.hit(Cap::CodeDynamic, it.span, LIKELY),
-            "require" => self.hit(Cap::CodeDynamic, it.span, LIKELY), // aliased loader: `var r = require`
+            _ if NET_GLOBALS.contains(&name) && self.global(it) => self.hit(Cap::NetClient, it.span, CERTAIN),
+            "eval" if self.global(it) => self.hit(Cap::CodeDynamic, it.span, LIKELY),
+            "require" if self.loader(it) => self.hit(Cap::CodeDynamic, it.span, LIKELY), // aliased loader: `var r = require`
             _ => {}
         }
     }
@@ -736,6 +756,58 @@ mod tests {
         assert_eq!(only("if (require.main === module) require.resolve('x')"), []);
         assert_eq!(only("class A { c(s) { return this._compile(s) } }"), []);
         assert_eq!(only("const a = <b />; require('child_process')"), [ProcSpawn]); // JSX in .js
+    }
+
+    #[test]
+    fn shadowing_resolves_through_scopes() {
+        // A shadowing local invents nothing...
+        assert_eq!(only("function f(process) { return process.env.TOKEN }"), []);
+        assert_eq!(
+            only("function load() { function require(m) { return m } require('child_process') }"),
+            []
+        );
+        assert_eq!(
+            only("const fs = require('fs'); function g(fs) { fs.writeFileSync('x') } fs.readFileSync('y')"),
+            [FsRead]
+        );
+        // ...and hides nothing outside its scope.
+        assert_eq!(
+            only("function f() { var process = {} } fetch(process.env.TOKEN)"),
+            [EnvRead, NetClient]
+        );
+        let src = "function a() {\n  function require() {}\n  require('child_process')\n}\nfunction b() { require('child_process') }";
+        let at: Vec<_> = analyze_js("x.js", src)
+            .into_iter()
+            .map(|f| (f.cap, f.location))
+            .collect();
+        assert_eq!(at, [(ProcSpawn, "x.js:5".to_string())]);
+        assert_eq!(only("function f(window) { window.x = 1 } window.y = 2"), [GlobalMutate]);
+        // A `require` that is not a function defined here may be the real loader.
+        assert_eq!(
+            only("(function (require) { require('child_process') })(require)"),
+            [CodeDynamic, ProcSpawn]
+        );
+        assert_eq!(
+            only(
+                "import { createRequire } from 'module'; const require = createRequire(import.meta.url); require('child_process')"
+            ),
+            [CodeDynamic, ProcSpawn]
+        );
+        // `declare` and type-only names bind nothing at runtime.
+        let ts = |s| {
+            let mut v: Vec<_> = analyze_js("x.ts", s).into_iter().map(|f| f.cap).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        assert_eq!(
+            ts("declare function require(id: string): any; require('child_process')"),
+            [ProcSpawn]
+        );
+        assert_eq!(
+            ts("declare var process: any; interface fetch {} fetch(process.env.X)"),
+            [EnvRead, NetClient]
+        );
     }
 
     #[test]
