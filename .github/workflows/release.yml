@@ -1,0 +1,74 @@
+# On a pushed v* tag: build leash for each platform, then publish the archives and SHA256SUMS as a GitHub Release.
+# The Action does not trust this SHA256SUMS. It checks action/checksums.txt, pinned per version (`just pin-release`).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-26-intel }
+          - { target: aarch64-apple-darwin, os: macos-26 }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: leash-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+      COPYFILE_DISABLE: 1 # macOS tar: no ._ metadata entries
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # ponytail: static musl, so one Linux binary runs on any distro. musl's malloc is slower than glibc's;
+      # swap the allocator if `leash lock` on large trees gets measurably slower than a glibc build.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          echo "CC_$(echo "$TARGET" | tr - _)=musl-gcc" >> "$GITHUB_ENV"
+      # ponytail: uses the runner image's stable Rust; pin the toolchain with the reproducible-builds work (1.0).
+      - run: rustup target add "$TARGET"
+      - run: cargo build --locked --release --target "$TARGET" -p leash-cli
+      - name: Smoke test and package
+        run: |
+          bin=target/$TARGET/release/leash
+          file "$bin"
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -Eq 'static(-pie|ally) linked'; fi
+          ("$bin" 2>&1 || true) | grep -q 'leash: usage:'
+          tar -czf "$ARCHIVE" LICENSE -C "$(dirname "$bin")" leash
+          shasum -a 256 "$ARCHIVE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum leash-* | tee SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          # Draft first, publish after every asset is attached: immutable releases reject later uploads.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG" --generate-notes \
+            leash-* SHA256SUMS
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

@@ -1,0 +1,2 @@
+# SHA-256 of each released leash archive, in sha256sum format. install.sh accepts only archives listed here.
+# After a release, run `just pin-release vX.Y.Z`, compare the new lines with the release run's job summary, commit.

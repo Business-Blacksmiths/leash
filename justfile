@@ -23,3 +23,13 @@ lint:
 # Run the CLI, e.g. `just leash lock --dir ../my-app`
 leash *args:
     cargo run -q --release -p leash-cli -- {{args}}
+
+# Lint the release workflow and Action installer, then test the installer offline (needs actionlint, shellcheck)
+release-check: build
+    actionlint
+    shellcheck action/*.sh
+    sh action/install_test.sh target/release/leash
+
+# After a release publishes: pin its checksums for the Action. Check them against the run's job summary, then commit.
+pin-release tag:
+    gh release download {{tag}} --repo Business-Blacksmiths/leash -p SHA256SUMS -O - >> action/checksums.txt
