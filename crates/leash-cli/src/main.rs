@@ -10,8 +10,10 @@ use std::{env, fs, thread};
 
 const USAGE: &str = "usage:
   leash lock [--dir DIR]           write DIR/leash.lock from package-lock.json or pnpm-lock.yaml
-  leash diff BASE [HEAD] [--json]  compare two leash.lock files (HEAD defaults to ./leash.lock);
-                                   exits 1 when any package gains a capability
+  leash diff BASE [HEAD] [--format text|json|markdown]
+                                   compare two leash.lock files (HEAD defaults to ./leash.lock);
+                                   exits 1 when any package gains a capability. --json = --format json;
+                                   markdown is the PR comment body
 
 env:
   LEASH_CACHE  tarball cache directory (default: $XDG_CACHE_HOME/leash or ~/.cache/leash)";
@@ -82,8 +84,18 @@ fn lock(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn diff(args: &[String]) -> Result<ExitCode, String> {
-    let json = args.iter().any(|a| a == "--json");
-    let files: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--json").collect();
+    let (mut format, mut files) = ("text", Vec::new());
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        match a {
+            "--json" => format = "json",
+            "--format" => format = it.next().ok_or(USAGE)?,
+            f => files.push(f),
+        }
+    }
+    if !["text", "json", "markdown"].contains(&format) {
+        return Err(USAGE.into());
+    }
     let (base, head) = match files[..] {
         [b] => (b, "leash.lock"),
         [b, h] => (b, h),
@@ -94,10 +106,10 @@ fn diff(args: &[String]) -> Result<ExitCode, String> {
         Lock::from_toml(&src).map_err(|e| format!("{p}: {e}"))
     };
     let changes = leash_core::diff(&read(base)?, &read(head)?);
-    if json {
-        println!("{}", serde_json::to_string_pretty(&changes).expect("serializable"));
-    } else {
-        print!("{}", leash_core::render(&changes));
+    match format {
+        "json" => println!("{}", serde_json::to_string_pretty(&changes).expect("serializable")),
+        "markdown" => print!("{}", leash_core::markdown::render(&changes)),
+        _ => print!("{}", leash_core::render(&changes)),
     }
     Ok(if leash_core::is_escalation(&changes) {
         ExitCode::from(1)

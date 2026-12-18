@@ -96,6 +96,14 @@ fn run(attack: &str) -> (i32, serde_json::Value, String) {
 
     let json = leash(&tmp, &["diff", b.to_str().unwrap(), a.to_str().unwrap(), "--json"]);
     let human = leash(&tmp, &["diff", b.to_str().unwrap(), a.to_str().unwrap()]);
+    let fmt = |f| leash(&tmp, &["diff", b.to_str().unwrap(), a.to_str().unwrap(), "--format", f]);
+    assert_eq!(fmt("json").stdout, json.stdout, "--json is --format json");
+    let md = fmt("markdown");
+    assert_eq!(md.status.code(), json.status.code());
+    assert!(
+        md.stdout.starts_with(b"<!-- leash:diff -->\n"),
+        "{attack}: markdown needs the marker"
+    );
     let changes = serde_json::from_slice(&json.stdout).unwrap();
     (
         json.status.code().unwrap(),
