@@ -4,6 +4,7 @@ use leash_core::Node;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// For pnpm entries without a `tarball` URL. leash-cli fetches URLs under it from the configured registry.
 const REGISTRY: &str = "https://registry.npmjs.org";
 
 /// Finds and parses the package-manager lockfile in `dir`.

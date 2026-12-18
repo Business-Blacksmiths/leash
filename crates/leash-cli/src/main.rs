@@ -1,5 +1,8 @@
+mod registry;
+
 use base64::Engine;
 use leash_core::{Finding, Lock, Node};
+use registry::Registry;
 use sha2::Digest;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -46,9 +49,10 @@ fn lock(args: &[String]) -> Result<ExitCode, String> {
         .into_values()
         .collect();
     let cache = cache_dir()?;
+    let reg = Registry::load(&dir, source == "yarn.lock", &|k| env::var(k).ok())?;
 
     let results = parallel(&unique, |n| {
-        fetch(&dir, &cache, n)
+        fetch(&dir, &cache, &reg, n)
             .and_then(|tgz| leash_js::analyze_tarball(&tgz))
             .map_err(|e| format!("{}@{}: {e}", n.name, n.version))
     });
@@ -176,7 +180,7 @@ fn verify(data: &[u8], alg: &str, expected: &[u8]) -> Result<(), String> {
 }
 
 /// Tarball bytes, verified against the lockfile integrity. Registry tarballs are cached by hash.
-fn fetch(project: &Path, cache: &Path, n: &Node) -> Result<Vec<u8>, String> {
+fn fetch(project: &Path, cache: &Path, reg: &Registry, n: &Node) -> Result<Vec<u8>, String> {
     let (alg, expected) = pick_hash(&n.integrity)?;
     if let Some(rel) = n.resolved.strip_prefix("file:") {
         let data = fs::read(project.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
@@ -190,10 +194,21 @@ fn fetch(project: &Path, cache: &Path, n: &Node) -> Result<Vec<u8>, String> {
     {
         return Ok(data);
     }
-    let data = ureq::get(&n.resolved)
+    let (url, auth) = reg.request(&n.name, &n.resolved)?;
+    // Credentials never follow a redirect. ureq's `SameHost` would ignore the port, which leaks to other
+    // services on the host.
+    // ponytail: same-host redirects lose auth too; follow by hand with a fresh `reg.request()` if a registry needs it
+    let mut req = ureq::get(&url)
+        .config()
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        .build();
+    if let Some(auth) = &auth {
+        req = req.header("Authorization", auth);
+    }
+    let data = req
         .call()
         .and_then(|mut r| r.body_mut().with_config().limit(MAX_TARBALL).read_to_vec())
-        .map_err(|e| format!("{}: {e}", n.resolved))?;
+        .map_err(|e| format!("{url}: {e}"))?;
     verify(&data, alg, &expected)?;
     fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
     let tmp = file.with_extension(format!("tmp{}", std::process::id()));
