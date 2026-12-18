@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 
+pub mod policy;
+
 pub const SCHEMA: &str = "leash.lock/v1";
 /// Locations kept per capability per package. Snippet hashes are kept in full.
 const MAX_LOCATIONS: usize = 5;
@@ -35,6 +37,20 @@ pub enum Cap {
 }
 
 impl Cap {
+    /// Every variant. Policy globs expand against this, so a cap missing here cannot be named in a policy.
+    pub const ALL: [Cap; 10] = [
+        Cap::CodeDynamic,
+        Cap::EnvRead,
+        Cap::FsRead,
+        Cap::FsWrite,
+        Cap::GlobalMutate,
+        Cap::InstallScript,
+        Cap::Native,
+        Cap::NetClient,
+        Cap::NetServer,
+        Cap::ProcSpawn,
+    ];
+
     pub fn as_str(self) -> &'static str {
         use Cap::*;
         match self {
@@ -68,7 +84,7 @@ impl fmt::Display for Cap {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Low,
@@ -93,6 +109,8 @@ pub struct Finding {
     /// Source text that triggered the finding. Hashed, never stored.
     pub snippet: String,
     pub confidence: Confidence,
+    /// Looks obfuscated (set by the analyzer, RED-115). Policies can deny `cap` only when this is set.
+    pub suspicious: bool,
 }
 
 /// One installed package in the dependency graph, as read from a package-manager lockfile.
@@ -113,6 +131,9 @@ pub struct Evidence {
     pub confidence: Confidence,
     /// Short hashes of the triggering source text; stable across line shifts, used for "new evidence".
     pub snippets: Vec<String>,
+    /// Any contributing finding was suspicious. Omitted when false, so older lockfiles stay byte-identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspicious: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -165,6 +186,7 @@ fn evidence(findings: &[Finding]) -> BTreeMap<Cap, Evidence> {
         e.1 = e.1.max(f.confidence);
         e.2.insert(snippet_hash(&f.snippet));
     }
+    let suspicious: BTreeSet<Cap> = findings.iter().filter(|f| f.suspicious).map(|f| f.cap).collect();
     by_cap
         .into_iter()
         .map(|(cap, (locs, confidence, snips))| {
@@ -181,6 +203,7 @@ fn evidence(findings: &[Finding]) -> BTreeMap<Cap, Evidence> {
                     locations,
                     confidence,
                     snippets: snips.into_iter().collect(),
+                    suspicious: suspicious.contains(&cap),
                 },
             )
         })
@@ -403,6 +426,7 @@ mod tests {
             location: loc.into(),
             snippet: snip.into(),
             confidence: Confidence::StaticCertain,
+            suspicious: false,
         }
     }
     fn node(name: &str, ver: &str, deps: Vec<usize>) -> Node {

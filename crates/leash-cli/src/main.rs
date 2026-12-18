@@ -12,6 +12,9 @@ const USAGE: &str = "usage:
   leash lock [--dir DIR]           write DIR/leash.lock from package-lock.json or pnpm-lock.yaml
   leash diff BASE [HEAD] [--json]  compare two leash.lock files (HEAD defaults to ./leash.lock);
                                    exits 1 when any package gains a capability
+  leash check [--dir DIR] [--base BASE] [--json]
+                                   check DIR/leash.lock against DIR/leash.policy.toml; packages
+                                   not in BASE (default: all) count as new; exits 1 on violations
 
 env:
   LEASH_CACHE  tarball cache directory (default: $XDG_CACHE_HOME/leash or ~/.cache/leash)";
@@ -24,6 +27,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("lock") => lock(&args[1..]),
         Some("diff") => diff(&args[1..]),
+        Some("check") => check(&args[1..]),
         _ => Err(USAGE.into()),
     };
     result.unwrap_or_else(|e| {
@@ -103,6 +107,39 @@ fn diff(args: &[String]) -> Result<ExitCode, String> {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    })
+}
+
+/// Exit codes are documented in `leash_core::policy`.
+fn check(args: &[String]) -> Result<ExitCode, String> {
+    let (mut dir, mut base, mut json) = (PathBuf::from("."), None, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dir" => dir = PathBuf::from(it.next().ok_or(USAGE)?),
+            "--base" => base = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
+            "--json" => json = true,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let read = |p: &Path| fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+    let read_lock = |p: &Path| Lock::from_toml(&read(p)?).map_err(|e| format!("{}: {e}", p.display()));
+    let policy_file = dir.join("leash.policy.toml");
+    let policy = leash_core::policy::Policy::from_toml(&read(&policy_file)?)
+        .map_err(|e| format!("{}: {e}", policy_file.display()))?;
+    let lock = read_lock(&dir.join("leash.lock"))?;
+    let base = base.as_deref().map(read_lock).transpose()?;
+
+    let violations = policy.check(&lock, base.as_ref());
+    if json {
+        println!("{}", serde_json::to_string_pretty(&violations).expect("serializable"));
+    } else {
+        print!("{}", leash_core::policy::render(&violations));
+    }
+    Ok(if violations.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     })
 }
 
