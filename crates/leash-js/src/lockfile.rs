@@ -1,4 +1,6 @@
-//! package-lock.json (v2/v3) and pnpm-lock.yaml (v6/v9) → dependency graph.
+//! package-lock.json (v2/v3), pnpm-lock.yaml (v6/v9) and yarn.lock (v1, Berry) → dependency graph.
+
+mod yarn;
 
 use leash_core::Node;
 use std::collections::BTreeMap;
@@ -15,6 +17,7 @@ pub fn read_lockfile(dir: &Path) -> Result<(&'static str, Vec<Node>), String> {
         ),
         ("npm-shrinkwrap.json", parse_package_lock),
         ("pnpm-lock.yaml", parse_pnpm_lock),
+        ("yarn.lock", yarn::parse_yarn_lock),
     ] {
         let path = dir.join(file);
         if path.exists() {
@@ -24,7 +27,10 @@ pub fn read_lockfile(dir: &Path) -> Result<(&'static str, Vec<Node>), String> {
                 .map_err(|e| format!("{}: {e}", path.display()));
         }
     }
-    Err(format!("no package-lock.json or pnpm-lock.yaml in {}", dir.display()))
+    Err(format!(
+        "no package-lock.json, pnpm-lock.yaml or yarn.lock in {}",
+        dir.display()
+    ))
 }
 
 fn skip(what: &str) {
